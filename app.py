@@ -3,6 +3,7 @@
     streamlit run app.py
 """
 import hmac
+import math
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -22,7 +23,7 @@ import printify_send.core.reconciler as _reconciler
 # Streamlit Cloud pulls new code without always restarting the process, so this file
 # can run against a reconciler module loaded before the pull. Reload it when it is
 # visibly older than the code here, instead of crashing until someone reboots the app.
-if not hasattr(_reconciler, "SELF_FULFILLED_SERVICES"):
+if getattr(_reconciler, "VERSION", 0) < 2:
     _reconciler = importlib.reload(_reconciler)
 
 from printify_send.core.reconciler import SELF_FULFILLED_SERVICES, ReconcileResult, reconcile
@@ -88,6 +89,36 @@ def reconcile_store(store_key: str, days: int) -> tuple[list[ReconcileResult], d
     return results, datetime.now(timezone.utc)
 
 
+FALLBACK_USD_TO_GBP = 0.77
+
+
+@st.cache_data(ttl=12 * 3600, show_spinner=False)
+def usd_to_gbp() -> float:
+    """Today's USD->GBP rate for the cost figures. Printify charges in dollars.
+
+    Display only, so it must never take the dashboard down: any failure falls back
+    to a fixed rate.
+    """
+    try:
+        import httpx
+
+        r = httpx.get(
+            "https://api.frankfurter.dev/v1/latest",
+            params={"base": "USD", "symbols": "GBP"},
+            timeout=3,
+            follow_redirects=True,
+        )
+        rate = float(r.json()["rates"]["GBP"])
+        return rate if 0.4 < rate < 1.5 else FALLBACK_USD_TO_GBP
+    except Exception:
+        return FALLBACK_USD_TO_GBP
+
+
+def pounds(cents: int) -> str:
+    """US cents -> whole pounds, rounded up (it's a 'have at least this much' figure)."""
+    return f"£{math.ceil(cents / 100 * usd_to_gbp()):,}"
+
+
 with st.sidebar:
     st.subheader("Filters")
     days = st.slider("Days to look back", 1, 14, 3)
@@ -134,6 +165,7 @@ st.caption("Shopify -> Printify pre-send verification")
 totals_slot = st.empty()
 grand_orders = 0
 grand_items = 0
+grand_safe_cents = 0
 
 if not selected_stores:
     st.info("Pick at least one store in the sidebar.")
@@ -187,7 +219,10 @@ for store in selected_stores:
     unsafe = [r for r in results if not r.is_safe_to_send and not r.error]
     errors = [r for r in results if r.error]
 
-    m1, m2, m3 = st.columns(3)
+    safe_cents = sum(r.printify_cost_cents for r in safe)
+    grand_safe_cents += safe_cents
+
+    m1, m2, m3, m4 = st.columns(4)
     m1.metric("On-hold", len(results))
     m2.metric("Safe to send", len(safe))
     m3.metric(
@@ -195,6 +230,14 @@ for store in selected_stores:
         len(unsafe) + len(errors),
         delta="blocked" if (unsafe or errors) else None,
         delta_color="inverse",
+    )
+    m4.metric(
+        "Cost to send",
+        pounds(safe_cents) if safe else "£0",
+        help=(
+            f"Printify's own price + shipping + tax for the {len(safe)} safe order(s): "
+            f"${safe_cents / 100:,.2f}, converted at {usd_to_gbp():.3f} and rounded up."
+        ),
     )
 
     if safe:
@@ -282,6 +325,7 @@ for store in selected_stores:
                     )
 
 with totals_slot.container():
-    t1, t2 = st.columns(2)
+    t1, t2, t3 = st.columns(3)
     t1.metric("On-hold orders (all stores)", grand_orders)
     t2.metric("Items in those orders", grand_items)
+    t3.metric("Cost to send all safe orders", pounds(grand_safe_cents))

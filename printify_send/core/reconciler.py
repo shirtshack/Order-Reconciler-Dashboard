@@ -19,6 +19,10 @@ from typing import Callable
 # of these belongs to our own warehouse; Printify must not produce it.
 SELF_FULFILLED_SERVICES = frozenset({"merchpanda-warehouse"})
 
+# Bump when app.py starts relying on something new here. app.py reloads this module
+# if the copy in memory is older (Streamlit Cloud can keep a pre-deploy copy loaded).
+VERSION = 2
+
 
 @dataclass
 class ReconcileResult:
@@ -37,6 +41,9 @@ class ReconcileResult:
     # is also holding. double_ship_qty > 0 always means is_safe_to_send is False.
     self_fulfilled_qty: int = 0
     double_ship_qty: int = 0
+    # What Printify will charge to produce this order, in US cents: its own
+    # total_price + total_shipping + total_tax from the on-hold order.
+    printify_cost_cents: int = 0
 
 
 def reconcile(
@@ -108,4 +115,8 @@ def reconcile(
         printify_items=printify_items,
         self_fulfilled_qty=self_fulfilled,
         double_ship_qty=double_ship,
+        printify_cost_cents=sum(
+            int(printify_order.get(k) or 0)
+            for k in ("total_price", "total_shipping", "total_tax")
+        ),
     )
