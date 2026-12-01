@@ -166,6 +166,24 @@ totals_slot = st.empty()
 grand_orders = 0
 grand_items = 0
 grand_safe_cents = 0
+# store -> its safe orders, collected in the loop below for the send-all control.
+safe_by_store: dict[str, list[ReconcileResult]] = {}
+
+# Carry-over from a send-all on the previous run. Reset its checkbox here, before the
+# widget is instantiated at the bottom of the script (same rule as the per-store ones).
+SEND_ALL_CONFIRM_KEY = "confirm_send_all"
+if "last_send_all" in st.session_state:
+    last_all = st.session_state.pop("last_send_all")
+    st.session_state[SEND_ALL_CONFIRM_KEY] = False
+    if last_all["sent"]:
+        st.success(
+            f"Sent {last_all['sent']} order(s) to production across "
+            f"{last_all['stores']} store(s). Details are under each store below."
+        )
+    if last_all["failed"]:
+        st.error(
+            f"{last_all['failed']} order(s) failed to send. See the red lines under each store."
+        )
 
 if not selected_stores:
     st.info("Pick at least one store in the sidebar.")
@@ -221,6 +239,8 @@ for store in selected_stores:
 
     safe_cents = sum(r.printify_cost_cents for r in safe)
     grand_safe_cents += safe_cents
+    if safe:
+        safe_by_store[store] = safe
 
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("On-hold", len(results))
@@ -329,3 +349,52 @@ with totals_slot.container():
     t1.metric("On-hold orders (all stores)", grand_orders)
     t2.metric("Items in those orders", grand_items)
     t3.metric("Cost to send all safe orders", pounds(grand_safe_cents))
+
+    # Send-all: every safe order in every store shown below, in one sweep. Uses the
+    # same safe lists and the same send call as the per-store buttons, so anything a
+    # store's own button would hold back (UNLINKED, DOUBLE SHIP, errors) is held back
+    # here too. Results are stashed under each store's own last_send key so they
+    # render in the usual place after the rerun.
+    total_safe = sum(len(v) for v in safe_by_store.values())
+    if total_safe:
+        all_conf_col, all_btn_col = st.columns([3, 1])
+        confirm_all = all_conf_col.checkbox(
+            f"Confirm: send ALL {total_safe} OK order(s) across "
+            f"{len(safe_by_store)} store(s) to production "
+            f"(about {pounds(grand_safe_cents)})",
+            key=SEND_ALL_CONFIRM_KEY,
+        )
+        if all_btn_col.button(
+            f"Send all {total_safe} to production",
+            type="primary",
+            disabled=not confirm_all,
+            key="send_all_btn",
+            use_container_width=True,
+        ) and confirm_all:  # never send on a click that arrives without the tick
+            sent = failed = done = 0
+            progress = st.progress(0.0, text=f"Sending 0/{total_safe}...")
+            for s_key, s_safe in safe_by_store.items():
+                pr = PrintifyClient(cfg["printify"][s_key])
+                s_ok: list[str] = []
+                s_bad: list[tuple[str, str]] = []
+                for r in s_safe:
+                    try:
+                        pr.send_to_production(r.printify_order_id)
+                        s_ok.append(r.shop_order_label)
+                    except Exception as e:  # API boundary
+                        s_bad.append((r.shop_order_label, f"{type(e).__name__}: {e}"))
+                    done += 1
+                    progress.progress(
+                        done / total_safe, text=f"Sending {done}/{total_safe} ({s_key})..."
+                    )
+                sent += len(s_ok)
+                failed += len(s_bad)
+                st.session_state[f"last_send_{s_key}"] = {"successes": s_ok, "failures": s_bad}
+            progress.empty()
+            st.session_state["last_send_all"] = {
+                "sent": sent,
+                "failed": failed,
+                "stores": len(safe_by_store),
+            }
+            reconcile_store.clear()
+            st.rerun()
