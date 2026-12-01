@@ -15,6 +15,16 @@ sys.path.insert(0, str(ROOT))
 from printify_send.clients.printify import PrintifyClient
 from printify_send.clients.shopify import ShopifyClient
 from printify_send.config import EXCLUDED_STORES, all_stores, load_cfg
+import importlib
+
+import printify_send.core.reconciler as _reconciler
+
+# Streamlit Cloud pulls new code without always restarting the process, so this file
+# can run against a reconciler module loaded before the pull. Reload it when it is
+# visibly older than the code here, instead of crashing until someone reboots the app.
+if not hasattr(_reconciler, "SELF_FULFILLED_SERVICES"):
+    _reconciler = importlib.reload(_reconciler)
+
 from printify_send.core.reconciler import SELF_FULFILLED_SERVICES, ReconcileResult, reconcile
 
 st.set_page_config(page_title="Order Reconciler", layout="wide")
