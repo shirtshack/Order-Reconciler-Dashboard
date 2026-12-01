@@ -86,6 +86,8 @@ for r in sorted(results, key=lambda x: (x.is_safe_to_send, x.shop_order_label)):
         status = "ERROR"
     elif r.is_safe_to_send:
         status = "OK"
+    elif r.double_ship_qty:
+        status = "DOUBLE"
     else:
         status = "UNLINKED"
     print(
@@ -94,3 +96,5 @@ for r in sorted(results, key=lambda x: (x.is_safe_to_send, x.shop_order_label)):
     )
     if r.error:
         print(f"          └─ {r.error}")
+    elif r.double_ship_qty:
+        print(f"          └─ {r.double_ship_qty} self-fulfilled item(s) also on Printify - cancel, do not send")

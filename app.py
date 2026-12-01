@@ -15,7 +15,7 @@ sys.path.insert(0, str(ROOT))
 from printify_send.clients.printify import PrintifyClient
 from printify_send.clients.shopify import ShopifyClient
 from printify_send.config import EXCLUDED_STORES, all_stores, load_cfg
-from printify_send.core.reconciler import ReconcileResult, reconcile
+from printify_send.core.reconciler import SELF_FULFILLED_SERVICES, ReconcileResult, reconcile
 
 st.set_page_config(page_title="Order Reconciler", layout="wide")
 
@@ -227,6 +227,12 @@ for store in selected_stores:
                 f":green[OK]  {r.shop_order_label}  -  "
                 f"{r.shopify_total_qty} item(s) ready"
             )
+        elif r.double_ship_qty:
+            header = (
+                f":red[DOUBLE SHIP]  {r.shop_order_label}  -  "
+                f"**{r.double_ship_qty} item(s) we ship ourselves are also on Printify**  -  "
+                f"cancel the Printify order, do not send"
+            )
         else:
             header = (
                 f":red[UNLINKED]  {r.shop_order_label}  -  "
@@ -245,9 +251,11 @@ for store in selected_stores:
                     f"total qty {r.shopify_total_qty}"
                 )
                 for li in r.shopify_items:
+                    ours = li.get("fulfillment_service") in SELF_FULFILLED_SERVICES
                     st.markdown(
                         f"- {li.get('name', '')}  \n"
                         f"  qty {li.get('quantity')} - SKU `{li.get('sku', '')}`"
+                        + ("  \n  :red[shipped by us - must not go to Printify]" if ours else "")
                     )
             with col_p:
                 st.markdown(

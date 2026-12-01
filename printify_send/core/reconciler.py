@@ -4,9 +4,20 @@ Matching rule: Printify's Shopify integration populates `metadata.shop_order_id`
 the Shopify order's numeric id. If total quantity on the Printify side is less than on
 the Shopify side, the missing items are unlinked products that Printify's integration
 silently dropped — the order must not be sent until they're linked manually.
+
+Second rule (the double-ship guard): a Shopify line whose `fulfillment_service` is one
+we ship ourselves must never be produced by Printify. Printify can still attach one of
+its products to such a line (a link to the wrong listing, a shared SKU, or a match it
+has stored), and when it does the totals above agree, so the first rule passes it. If
+Printify holds more units than the Shopify lines it is meant to make, the surplus is
+self-fulfilled stock about to be made twice — block the order.
 """
 from dataclasses import dataclass, field
 from typing import Callable
+
+# Shopify fulfilment-service handles for stock we ship ourselves. A line carrying one
+# of these belongs to our own warehouse; Printify must not produce it.
+SELF_FULFILLED_SERVICES = frozenset({"merchpanda-warehouse"})
 
 
 @dataclass
@@ -22,6 +33,10 @@ class ReconcileResult:
     shopify_items: list[dict] = field(default_factory=list)
     printify_items: list[dict] = field(default_factory=list)
     error: str | None = None
+    # Units on the Shopify order that we ship ourselves, and how many of them Printify
+    # is also holding. double_ship_qty > 0 always means is_safe_to_send is False.
+    self_fulfilled_qty: int = 0
+    double_ship_qty: int = 0
 
 
 def reconcile(
@@ -73,6 +88,12 @@ def reconcile(
     shopify_items = shopify_order.get("line_items") or []
     shopify_total = sum(int(li.get("quantity", 0)) for li in shopify_items)
     diff = shopify_total - printify_total
+    self_fulfilled = sum(
+        int(li.get("quantity", 0))
+        for li in shopify_items
+        if li.get("fulfillment_service") in SELF_FULFILLED_SERVICES
+    )
+    double_ship = max(0, printify_total - (shopify_total - self_fulfilled))
 
     return ReconcileResult(
         printify_order_id=printify_order_id,
@@ -82,7 +103,9 @@ def reconcile(
         shopify_total_qty=shopify_total,
         printify_total_qty=printify_total,
         unlinked_qty=max(0, diff),
-        is_safe_to_send=(diff == 0),
+        is_safe_to_send=(diff == 0 and double_ship == 0),
         shopify_items=shopify_items,
         printify_items=printify_items,
+        self_fulfilled_qty=self_fulfilled,
+        double_ship_qty=double_ship,
     )
