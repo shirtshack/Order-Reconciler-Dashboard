@@ -15,9 +15,17 @@ sys.path.insert(0, str(ROOT))
 
 from printify_send.clients.printify import PrintifyClient
 from printify_send.clients.shopify import ShopifyClient
+import importlib
+
+import printify_send.config as _config
+
+# Same stale-module problem as the reconciler below: Streamlit Cloud can run this file
+# against a config module loaded before the pull, which has no hub_settings yet.
+if not hasattr(_config, "hub_settings"):
+    _config = importlib.reload(_config)
+
 from printify_send.config import EXCLUDED_STORES, all_stores, hub_settings, load_cfg, load_secrets
 from printify_send.core import hub_holds
-import importlib
 
 import printify_send.core.reconciler as _reconciler
 
