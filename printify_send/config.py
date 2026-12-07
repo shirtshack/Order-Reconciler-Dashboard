@@ -75,6 +75,16 @@ def load_cfg(fallback=None) -> dict:
     }
 
 
+def hub_settings(raw) -> tuple[str, str] | None:
+    """(base_url, token) for the Support Hub's held-orders list, from the raw secrets
+    mapping's [support_hub] section, or None when either value is missing."""
+    hub = dict((raw or {}).get("support_hub", {}) or {})
+    base, token = (hub.get("base_url") or "").strip(), (hub.get("worker_token") or "").strip()
+    if not base or not token:
+        return None
+    return base.rstrip("/"), token
+
+
 def all_stores(cfg: dict) -> list[str]:
     """Store keys usable by the reconciler: paired on both APIs, not excluded."""
     paired = set(cfg.get("shopify", {})) & set(cfg.get("printify", {}))

@@ -15,7 +15,8 @@ sys.path.insert(0, str(ROOT))
 
 from printify_send.clients.printify import PrintifyClient
 from printify_send.clients.shopify import ShopifyClient
-from printify_send.config import EXCLUDED_STORES, all_stores, load_cfg
+from printify_send.config import EXCLUDED_STORES, all_stores, hub_settings, load_cfg, load_secrets
+from printify_send.core import hub_holds
 import importlib
 
 import printify_send.core.reconciler as _reconciler
@@ -56,6 +57,18 @@ check_password()
 # password in check_password() above is separate and always reads st.secrets.
 cfg = load_cfg(fallback=st.secrets)
 ALL_STORES = all_stores(cfg)
+# The Support Hub's held-orders list: [support_hub] base_url + worker_token.
+HUB = hub_settings(load_secrets(fallback=st.secrets))
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def hub_hold_list() -> hub_holds.HoldList:
+    return hub_holds.load(HUB)
+
+
+def final_check(to_send, store, override):
+    base, token = HUB or (None, None)
+    return hub_holds.final_check(to_send, store, base, token, override=override)
 
 
 @st.cache_data(ttl=60, show_spinner=False)
@@ -157,10 +170,18 @@ with st.sidebar:
     st.divider()
     if st.button("Refresh (clear cache)", use_container_width=True):
         reconcile_store.clear()
+        hub_hold_list.clear()
         st.rerun()
 
 st.title("Order reconciler")
 st.caption("Shopify -> Printify pre-send verification")
+
+holdlist = hub_hold_list()
+if not holdlist.ok:
+    st.error(
+        f"Support Hub can't be reached: {holdlist.error}. Held orders can't be checked. "
+        "Every send now needs the extra tick \"Send anyway\"."
+    )
 
 totals_slot = st.empty()
 grand_orders = 0
@@ -172,9 +193,11 @@ safe_by_store: dict[str, list[ReconcileResult]] = {}
 # Carry-over from a send-all on the previous run. Reset its checkbox here, before the
 # widget is instantiated at the bottom of the script (same rule as the per-store ones).
 SEND_ALL_CONFIRM_KEY = "confirm_send_all"
+SEND_ALL_OVERRIDE_KEY = "override_send_all"
 if "last_send_all" in st.session_state:
     last_all = st.session_state.pop("last_send_all")
     st.session_state[SEND_ALL_CONFIRM_KEY] = False
+    st.session_state[SEND_ALL_OVERRIDE_KEY] = False
     if last_all["sent"]:
         st.success(
             f"Sent {last_all['sent']} order(s) to production across "
@@ -183,6 +206,11 @@ if "last_send_all" in st.session_state:
     if last_all["failed"]:
         st.error(
             f"{last_all['failed']} order(s) failed to send. See the red lines under each store."
+        )
+    if last_all.get("held"):
+        st.warning(
+            f"{last_all['held']} order(s) were not sent: held by the Support Hub at the moment "
+            "of sending. See each store below."
         )
 
 if not selected_stores:
@@ -207,13 +235,17 @@ for store in selected_stores:
     # to touch session_state for the checkbox key here.
     last_send_key = f"last_send_{store}"
     checkbox_key = f"confirm_send_{store}"
+    override_key = f"override_send_{store}"
     if last_send_key in st.session_state:
         last = st.session_state.pop(last_send_key)
         st.session_state[checkbox_key] = False  # uncheck for next click
+        st.session_state[override_key] = False
         for label in last.get("successes", []):
             st.success(f"Sent {label} to production")
         for label, err in last.get("failures", []):
             st.error(f"{label} failed - {err}")
+        for label in last.get("skipped", []):
+            st.warning(f"{label} not sent - held by the Support Hub (or the hub could not be checked)")
 
     try:
         with st.spinner(f"Loading {store}..."):
@@ -233,9 +265,12 @@ for store in selected_stores:
         st.success(f"No on-hold orders in the last {days} days.")
         continue
 
-    safe = [r for r in results if r.is_safe_to_send]
-    unsafe = [r for r in results if not r.is_safe_to_send and not r.error]
-    errors = [r for r in results if r.error]
+    # Orders the Support Hub holds never count as safe, whatever the reconcile says.
+    sendable, held = hub_holds.split(results, store, holdlist)
+    held_ids = {id(r) for r in held}
+    safe = [r for r in sendable if r.is_safe_to_send]
+    unsafe = [r for r in sendable if not r.is_safe_to_send and not r.error]
+    errors = [r for r in sendable if r.error]
 
     safe_cents = sum(r.printify_cost_cents for r in safe)
     grand_safe_cents += safe_cents
@@ -244,7 +279,8 @@ for store in selected_stores:
 
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("On-hold", len(results))
-    m2.metric("Safe to send", len(safe))
+    m2.metric("Safe to send", len(safe),
+              help=f"{len(held)} held by the Support Hub" if held else None)
     m3.metric(
         "Needs attention",
         len(unsafe) + len(errors),
@@ -266,33 +302,53 @@ for store in selected_stores:
             f"Confirm: send {len(safe)} OK order(s) for {store} to production",
             key=checkbox_key,
         )
+        override = True
+        if not holdlist.ok:
+            override = conf_col.checkbox(
+                "Send anyway: held orders may go out (Support Hub can't be checked)",
+                key=override_key,
+            )
         if btn_col.button(
             f"Send {len(safe)} to production",
             type="primary",
-            disabled=not confirm,
+            disabled=not (confirm and override),
             key=f"send_btn_{store}",
             use_container_width=True,
-        ):
+        ) and confirm and override:
+            # Ask the hub again now: a hold placed since the page loaded still counts.
+            to_send, skipped = final_check(safe, store, override=not holdlist.ok)
             pr = PrintifyClient(cfg["printify"][store])
             successes: list[str] = []
             failures: list[tuple[str, str]] = []
-            progress = st.progress(0.0, text=f"Sending 0/{len(safe)}...")
-            for i, r in enumerate(safe, start=1):
+            progress = st.progress(0.0, text=f"Sending 0/{len(to_send)}...")
+            for i, r in enumerate(to_send, start=1):
                 try:
                     pr.send_to_production(r.printify_order_id)
                     successes.append(r.shop_order_label)
                 except Exception as e:  # API boundary
                     failures.append((r.shop_order_label, f"{type(e).__name__}: {e}"))
-                progress.progress(i / len(safe), text=f"Sending {i}/{len(safe)}...")
+                progress.progress(i / len(to_send), text=f"Sending {i}/{len(to_send)}...")
             progress.empty()
             # Stash results for display after the rerun — on the next run we'll pop these
             # from session_state and render them, then the checkbox reset happens legally
             # (before the widget is re-instantiated).
-            st.session_state[last_send_key] = {"successes": successes, "failures": failures}
+            st.session_state[last_send_key] = {"successes": successes, "failures": failures,
+                                               "skipped": [r.shop_order_label for r in skipped]}
             reconcile_store.clear()
             st.rerun()
 
     for r in sorted(results, key=order_sort_key):
+        hold = holdlist.holds.get((store, str(r.shop_order_id))) if id(r) in held_ids else None
+        if hold:
+            ticket = f" ({hold['ticket_number']})" if hold["ticket_number"] else ""
+            with st.expander(
+                f":blue[HELD by Support Hub]  {r.shop_order_label}  -  {hold['reason']}{ticket}",
+                expanded=False,
+            ):
+                st.markdown(f"Not sent while the hub holds it. Reason: {hold['reason']}")
+                if hold["url"]:
+                    st.markdown(f"[Open the ticket{ticket}]({hold['url']})")
+            continue
         if r.error:
             header = f":orange[ERROR]  {r.shop_order_label or '(no label)'}  -  {r.error}"
         elif r.is_safe_to_send:
@@ -364,20 +420,30 @@ with totals_slot.container():
             f"(about {pounds(grand_safe_cents)})",
             key=SEND_ALL_CONFIRM_KEY,
         )
+        override_all = True
+        if not holdlist.ok:
+            override_all = all_conf_col.checkbox(
+                "Send anyway: held orders may go out (Support Hub can't be checked)",
+                key=SEND_ALL_OVERRIDE_KEY,
+            )
         if all_btn_col.button(
             f"Send all {total_safe} to production",
             type="primary",
-            disabled=not confirm_all,
+            disabled=not (confirm_all and override_all),
             key="send_all_btn",
             use_container_width=True,
-        ) and confirm_all:  # never send on a click that arrives without the tick
-            sent = failed = done = 0
+        ) and confirm_all and override_all:  # never send on a click that arrives without the ticks
+            sent = failed = done = held_n = 0
             progress = st.progress(0.0, text=f"Sending 0/{total_safe}...")
             for s_key, s_safe in safe_by_store.items():
+                # Ask the hub again per store, right before its orders go.
+                s_send, s_skipped = final_check(s_safe, s_key, override=not holdlist.ok)
+                held_n += len(s_skipped)
+                done += len(s_skipped)
                 pr = PrintifyClient(cfg["printify"][s_key])
                 s_ok: list[str] = []
                 s_bad: list[tuple[str, str]] = []
-                for r in s_safe:
+                for r in s_send:
                     try:
                         pr.send_to_production(r.printify_order_id)
                         s_ok.append(r.shop_order_label)
@@ -389,11 +455,15 @@ with totals_slot.container():
                     )
                 sent += len(s_ok)
                 failed += len(s_bad)
-                st.session_state[f"last_send_{s_key}"] = {"successes": s_ok, "failures": s_bad}
+                st.session_state[f"last_send_{s_key}"] = {
+                    "successes": s_ok, "failures": s_bad,
+                    "skipped": [r.shop_order_label for r in s_skipped],
+                }
             progress.empty()
             st.session_state["last_send_all"] = {
                 "sent": sent,
                 "failed": failed,
+                "held": held_n,
                 "stores": len(safe_by_store),
             }
             reconcile_store.clear()
