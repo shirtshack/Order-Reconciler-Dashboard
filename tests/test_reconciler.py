@@ -44,6 +44,30 @@ def test_mixed_order_where_printify_holds_only_its_own_line_is_not_a_double():
     assert r.double_ship_qty == 0 and r.self_fulfilled_qty == 1
 
 
+def _so_edited(*lines):
+    """Shopify order after an order edit: (quantity, current_quantity, service)."""
+    return lambda _id: {"line_items": [
+        {"quantity": q, "current_quantity": c, "fulfillment_service": s} for q, c, s in lines]}
+
+
+def test_lines_removed_by_an_order_edit_do_not_count():
+    # Two XL lines swapped for L by an order edit; Printify holds the 3 live tees.
+    r = reconcile(_po(2, 1), _so_edited((1, 1, "printify"), (1, 0, "printify"), (1, 0, "printify"),
+                                        (1, 1, "printify"), (1, 1, "printify")))
+    assert r.is_safe_to_send and r.unlinked_qty == 0 and r.shopify_total_qty == 3
+
+
+def test_removed_line_still_on_printify_blocks():
+    # A line taken off the Shopify order but still on the Printify order would ship extra.
+    r = reconcile(_po(1, 1), _so_edited((1, 1, "printify"), (1, 0, "printify")))
+    assert not r.is_safe_to_send and r.double_ship_qty == 1
+
+
+def test_removed_self_fulfilled_line_is_not_counted_as_self_fulfilled():
+    r = reconcile(_po(1), _so_edited((1, 1, "printify"), (1, 0, "merchpanda-warehouse")))
+    assert r.is_safe_to_send and r.self_fulfilled_qty == 0
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

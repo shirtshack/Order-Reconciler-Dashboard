@@ -46,6 +46,15 @@ class ReconcileResult:
     printify_cost_cents: int = 0
 
 
+def _live_qty(line_item: dict) -> int:
+    """Quantity still on the Shopify order. An order edit (size swap, removed line) keeps the
+    old line with `current_quantity` 0; counting `quantity` would read the order as having
+    unlinked items and hold it forever."""
+    if line_item.get("current_quantity") is not None:
+        return int(line_item["current_quantity"])
+    return int(line_item.get("quantity", 0))
+
+
 def reconcile(
     printify_order: dict,
     get_shopify_order: Callable[[str], dict | None],
@@ -93,10 +102,10 @@ def reconcile(
         )
 
     shopify_items = shopify_order.get("line_items") or []
-    shopify_total = sum(int(li.get("quantity", 0)) for li in shopify_items)
+    shopify_total = sum(_live_qty(li) for li in shopify_items)
     diff = shopify_total - printify_total
     self_fulfilled = sum(
-        int(li.get("quantity", 0))
+        _live_qty(li)
         for li in shopify_items
         if li.get("fulfillment_service") in SELF_FULFILLED_SERVICES
     )
